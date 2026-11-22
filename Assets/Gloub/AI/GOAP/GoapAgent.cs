@@ -23,6 +23,10 @@ namespace Gloub.AI.GOAP
     {
         /// <summary>How much more urgent another goal must be to interrupt the current plan.</summary>
         public float InterruptMargin = 0.22f;
+        /// <summary>Real seconds an action may spend walking before the plan is dropped.</summary>
+        public float MaxMoveSeconds = 40f;
+        public bool Verbose;
+        public string LastFail => _failReason;
         public Action BeforePlan;
         public Action<GoapAction> ActionStarted;
 
@@ -73,16 +77,28 @@ namespace Gloub.AI.GOAP
             }
         }
 
+        readonly Dictionary<string, float> _blockedUntil = new Dictionary<string, float>();
+
+        bool Blocked(GoapGoal g) => _blockedUntil.TryGetValue(g.Name, out var t) && Time.time < t;
+
+        GoapGoal PickBest(List<GoapGoal> goals)
+        {
+            GoapGoal best = null;
+            for (int i = 0; i < goals.Count; i++)
+            {
+                var g = goals[i];
+                if (g.Priority <= 0f || Blocked(g)) continue;
+                if (best == null || g.Priority > best.Priority) best = g;
+            }
+            return best;
+        }
+
         public void Tick(float dt)
         {
             if (Sense == null || EvaluateGoals == null) return;
 
             var goals = EvaluateGoals() ?? _scratchGoals;
-            GoapGoal best = null;
-            for (int i = 0; i < goals.Count; i++)
-            {
-                if (best == null || goals[i].Priority > best.Priority) best = goals[i];
-            }
+            var best = PickBest(goals);
             if (best == null) return;
 
             bool planDone = RunningAction == null && _planIndex >= ActivePlan.Count;
@@ -95,10 +111,22 @@ namespace Gloub.AI.GOAP
             {
                 if (betterGoal && RunningAction != null && _entered)
                     RunningAction.OnExit(this);
+                RunningAction = null;
+                _entered = false;
 
-                BeginPlan(best);
+                // Try goals in priority order; a goal with no plan is skipped for a few seconds.
+                for (int attempt = 0; attempt < 5 && best != null; attempt++)
+                {
+                    BeginPlan(best);
+                    if (ActivePlan.Count > 0) break;
+                    _blockedUntil[best.Name] = Time.time + 2.5f + attempt * 0.5f;
+                    best = PickBest(goals);
+                }
                 if (ActivePlan.Count == 0)
+                {
+                    ActiveGoal = null;
                     _replanAt = Time.time + 0.55f;
+                }
             }
 
             Execute(dt);
@@ -217,7 +245,7 @@ namespace Gloub.AI.GOAP
                 _stuckTimer += dt;
             }
 
-            if (_stuckTimer > 7.5f || _moveTimer > 22f)
+            if (_stuckTimer > 7.5f || _moveTimer > MaxMoveSeconds)
                 _failed = true;
         }
 
@@ -240,6 +268,18 @@ namespace Gloub.AI.GOAP
             FailPlan(reason);
         }
 
+        /// <summary>Drop the current plan without counting it as a failure (used when another Gloub engages this one).</summary>
+        public void Abort()
+        {
+            if (RunningAction != null && _entered) RunningAction.OnExit(this);
+            RunningAction = null;
+            _entered = false;
+            ActivePlan.Clear();
+            _planIndex = 0;
+            ActiveGoal = null;
+            if (Mover != null) Mover.StopMoving();
+        }
+
         static float Horizontal(Vector3 a, Vector3 b)
         {
             a.y = 0f;
@@ -260,6 +300,7 @@ namespace Gloub.AI.GOAP
 
         void Emit(string message)
         {
+            if (!Verbose) return;
             string line = $"[t={Time.time:F1}] {DisplayName}: {message}";
             if (Log != null) Log(line);
             else Debug.Log(line);

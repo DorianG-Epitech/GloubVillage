@@ -13,6 +13,7 @@ namespace Gloub.AI
         public float SteerAvoidRadius = 0.95f;
 
         NavMeshAgent _agent;
+        public NavMeshAgent Agent => _agent;
         bool _useNav;
         Vector3 _steerTarget;
         bool _steering;
@@ -77,14 +78,14 @@ namespace Gloub.AI
             _agent = GetComponent<NavMeshAgent>();
             if (_agent == null) _agent = gameObject.AddComponent<NavMeshAgent>();
 
-            _agent.radius = 0.62f; // body is ~0.65 wide; keeps chat partners apart
+            _agent.radius = 0.45f; // body is ~0.65 wide; keeps chat partners apart
             _agent.height = 1.55f;
             _agent.speed = WalkSpeed;
             _agent.acceleration = 12f;
             _agent.angularSpeed = 260f;
             _agent.stoppingDistance = 0.42f;
             _agent.autoBraking = true;
-            _agent.obstacleAvoidanceType = ObstacleAvoidanceType.HighQualityObstacleAvoidance;
+            _agent.obstacleAvoidanceType = ObstacleAvoidanceType.MedQualityObstacleAvoidance;
             _agent.avoidancePriority = avoidPriority;
             _agent.baseOffset = 0f;
             // The Gloub prefab's face looks along local -Z; NavMeshAgent would turn +Z
@@ -110,10 +111,16 @@ namespace Gloub.AI
             }
         }
 
+        public void SetSpeed(float speed)
+        {
+            WalkSpeed = speed;
+            if (_agent != null) _agent.speed = speed;
+        }
+
         public void MoveTo(Vector3 destination)
         {
             destination.y = transform.position.y;
-            if (_useNav && _agent != null && _agent.enabled)
+            if (_useNav && _agent != null && _agent.enabled && _agent.isOnNavMesh)
             {
                 if (NavMesh.SamplePosition(destination, out var hit, 2.0f, NavMesh.AllAreas))
                     destination = hit.position;
@@ -131,6 +138,7 @@ namespace Gloub.AI
             if (_useNav && _agent != null && _agent.enabled)
             {
                 if (Horizontal(transform.position, destination) <= radius) return true;
+                if (!_agent.isOnNavMesh) return Horizontal(transform.position, destination) <= radius * 2f;
                 if (_agent.pathPending) return false;
                 if (_agent.hasPath && _agent.remainingDistance <= Mathf.Max(_agent.stoppingDistance, radius * 0.7f)
                     && _agent.velocity.sqrMagnitude < 0.08f)
@@ -145,12 +153,13 @@ namespace Gloub.AI
         {
             _steering = false;
             _steerSpeed = 0f;
-            if (_useNav && _agent != null && _agent.enabled && _agent.hasPath)
+            if (_useNav && _agent != null && _agent.enabled && _agent.isOnNavMesh && _agent.hasPath)
                 _agent.ResetPath();
         }
 
         void Update()
         {
+            if (_useNav && _agent != null && !_agent.enabled) return;
             if (_useNav || !_steering) return;
 
             var pos = transform.position;

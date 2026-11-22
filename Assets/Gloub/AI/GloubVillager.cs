@@ -1,543 +1,557 @@
 using System.Collections.Generic;
 using Gloub.AI.GOAP;
+using Gloub.Life;
 using Gloub.Village;
 using UnityEngine;
+using UnityEngine.AI;
 
 namespace Gloub.AI
 {
+    public static class F
+    {
+        public const string HasFruit = "HasFruit", FruitAvail = "FruitAvail", CanBuyFood = "CanBuyFood", HasHome = "HasHome";
+        public const string Fed = "Fed", Drank = "Drank", Rested = "Rested", Clean = "Clean", Worked = "Worked", Studied = "Studied";
+        public const string Socialized = "Socialized", Entertained = "Entertained", Comforted = "Comforted", Accomplished = "Accomplished";
+        public const string CaredChild = "CaredChild", Dated = "Dated", Mourned = "Mourned", Attended = "Attended", Healed = "Healed";
+        public const string BreakDone = "BreakDone", Intervened = "Intervened", Idled = "Idled";
+    }
+
     /// <summary>
-    /// Village-specific brain: decaying needs, sensed world state, goal priorities,
-    /// and the concrete GOAP action set. The generic GoapAgent does the planning
-    /// and execution.
+    /// One Gloub: identity, personality, needs, mind, relationships, family, job, home, health.
+    /// The GOAP agent plans concrete actions toward the goal with the highest priority;
+    /// priorities come from needs, schedule (day/night, work, school), personality and social life.
     /// </summary>
     public sealed class GloubVillager : MonoBehaviour
     {
-        public string DisplayName;
+        // ---------- identity
         public int Id;
-        public bool HasFood;
+        public string FirstName = "Gloub", LastName = "";
+        public string DisplayName => FirstName + " " + LastName;
+        public Sex Sex;
+        public Orientation Orient;
+        public float Age;
+        public LifeStage Stage { get; private set; }
+        public float BornDay;
+        public Traits Traits;
+        public LifeNeeds Needs;
+        public Mind Mind;
+        public readonly Dictionary<int, Relation> Relations = new Dictionary<int, Relation>();
+
+        // ---------- family / love
+        public int MotherId = -1, FatherId = -1, PartnerId = -1, AffairId = -1;
+        public bool Married;
+        public float CoupleSinceHour, LastDateHour = -99f, LastMournHour = -99f;
+        public readonly List<int> ChildrenIds = new List<int>();
+        public bool Pregnant;
+        public float PregHours;
+        public int PregFatherId = -1;
+        public bool Widowed;
+
+        // ---------- work / status
+        public Job Job;
+        public readonly float[] Skills = new float[12];
+        public float Education;
+        public float Money;
+        public float Prestige = 10f;
+        public float HoursWorkedToday, HoursWorkedTotal;
         public HomeBed Home;
+
+        // ---------- body
+        public float Health = 1f;
+        public bool Sick;
+        public float SickHours, Injury, StarveHours;
+        public float Hue, SizeGene = 1f;
+        public bool Alive = true;
+
+        // ---------- runtime
         public VillageController Village;
-        public GloubNeeds Needs { get; private set; }
         public GoapAgent Agent { get; private set; }
+        public GloubMover Mover { get; private set; }
+        public System.Random Rng;
+        public float EngagedUntil;
+        public GloubVillager EngagedWith;
+        public string EngagedLabel;
+        public bool Fighting;
+        public bool Sleeping;
+        public bool Inside;
+        public string Emote = "";
+        public float EmoteUntil;
+        public Color EmoteColor = Color.white;
+        public GloubVillager InterveneTarget;
+        public GloubVillager CareTarget;
+        public GloubVillager SocialTarget;
+        public HomeBed InsideHouse;
+        public Vector3 CribOffset;
+        public string LastActivity = "";
+        public float NextSlowTick;
+        float _nextEncounter;
+        Renderer[] _renderers;
+        float _lastStageScale = -1f;
 
-        public bool IsChatting { get; private set; }
-        public bool IsAvailableForChat =>
-            Needs != null && !Needs.Sleeping && !IsBusyWithVitalAction;
+        public bool IsChief => Village != null && Village.Society != null && Village.Society.ChiefId == Id;
+        public bool IsAdult => Stage == LifeStage.Adulte || Stage == LifeStage.Ancien;
+        public bool IsChild => Stage == LifeStage.Enfant || Stage == LifeStage.Ado;
+        public float Now => Village != null ? Village.Clock.TotalHours : 0f;
+        public bool Engaged => Now < EngagedUntil && EngagedWith != null;
+        public bool Breaking => Mind != null && Mind.Break != Breakdown.Aucune;
+        public float Skill => (int)Job < Skills.Length ? Skills[(int)Job] : 0f;
 
-        bool IsBusyWithVitalAction
+        public string CurrentActionLabel
         {
             get
             {
-                var running = Agent != null ? Agent.RunningAction : null;
-                if (running == null) return false;
-                return running is DrinkAction || running is EatAction || running is SleepAction || running is PickFruitAction
-                       || running is DreamAloneAction || running is OfferFruitAction;
+                if (!Alive) return "Repose en paix";
+                if (Stage == LifeStage.Bebe) return Sleeping ? "Dort" : (Needs[Need.Faim] < 0.3f ? "Pleure, a faim" : "Gazouille");
+                if (Engaged) return EngagedLabel ?? "Occupé(e)";
+                if (Agent == null) return "…";
+                return Agent.RunningAction != null ? (Agent.RunningAction.ShortLabel ?? Agent.RunningAction.Name) : "Réfléchit…";
             }
         }
 
-        public string CurrentActionLabel => Agent != null ? Agent.RunningLabel : "…";
+        public string GoalLabel => Agent != null && Agent.ActiveGoal != null ? Agent.ActiveGoal.Name : "—";
 
-        readonly List<GoapGoal> _goals = new List<GoapGoal>(5);
-        GoapGoal _drinkGoal;
-        GoapGoal _eatGoal;
-        GoapGoal _sleepGoal;
-        GoapGoal _socialGoal;
-        GoapGoal _idleGoal;
+        // ---------- goals
+        readonly List<GoapGoal> _goals = new List<GoapGoal>(20);
+        GoapGoal gEat, gDrink, gSleep, gWash, gWork, gSchool, gSocial, gFun, gComfort, gPurpose, gCare, gDate, gMourn, gEvent, gHeal, gBreak, gIntervene, gIdle;
 
-        GoapGoal _helpGoal;
-        GoapGoal _stockGoal;
-
-        public GloubPersonality Personality { get; private set; }
-        public GloubVillager HelpTarget { get; private set; }
-        float _helpCooldownUntil;
-        System.Random _rng;
-        readonly Dictionary<string, float> _noise = new Dictionary<string, float>();
-        FruitBush _preferredBush;
-
-        // --- stats for the soak report
-        public readonly Dictionary<string, int> Starts = new Dictionary<string, int>();
-        public readonly Dictionary<string, float> NeedSumAtStart = new Dictionary<string, float>();
-        public int HelpsGiven;
-        public bool LastSocialWasDream;
-
-        public float DistanceWeight => Personality == null ? 0.12f
-            : Mathf.Lerp(PersonalityTuning.DistWeightEmpath, PersonalityTuning.DistWeightLogic, Personality.T);
-        public float ChatDuration => Personality == null ? 2.6f
-            : Mathf.Lerp(PersonalityTuning.ChatTimeIntro, PersonalityTuning.ChatTimeExtro, Personality.S);
-
-        GloubVillager _stickyPartner;
-        float _stickyUntil;
-        GloubVillager _chatPartner;
-
-        public void Setup(int id, string displayName, HomeBed home, VillageController village, int seedOffset)
+        public void Setup(VillageController village, int id, System.Random rng)
         {
-            Id = id;
-            DisplayName = displayName;
-            Home = home;
             Village = village;
-            name = $"Gloub_{displayName}";
+            Id = id;
+            Rng = rng;
+            if (Needs == null) Needs = new LifeNeeds();
+            if (Mind == null) Mind = new Mind();
+            if (Traits == null) Traits = Gloub.Life.Traits.Random(rng);
+            Needs.Configure(Traits, Stage);
+            Mind.Baseline = (Traits.Has(Quirk.Optimiste) ? 7f : 0f) - (Traits.Has(Quirk.Pessimiste) ? 7f : 0f) + (0.5f - Traits.N) * 10f;
+            name = "Gloub_" + FirstName + "_" + id;
+            _renderers = GetComponentsInChildren<Renderer>(true);
 
-            Needs = new GloubNeeds();
-            var rng = new System.Random(village.Seed * 7919 + id * 97 + seedOffset);
-            _rng = new System.Random(village.Seed * 31 + id * 1013);
-            Personality = GetComponent<GloubPersonality>();
-            if (Personality == null)
-            {
-                Personality = gameObject.AddComponent<GloubPersonality>();
-                var gen = GloubPersonality.Generate(8, village.Seed)[Mathf.Abs(id) % 8];
-                Personality.Sociabilite = gen[0]; Personality.Imagination = gen[1];
-                Personality.Rationalite = gen[2]; Personality.Organisation = gen[3];
-            }
-            Needs.SocialDecay *= Mathf.Lerp(PersonalityTuning.SocialDecayIntro, PersonalityTuning.SocialDecayExtro, Personality.S);
-            Needs.Thirst = 0.45f + (float)rng.NextDouble() * 0.50f;
-            Needs.Hunger = 0.40f + (float)rng.NextDouble() * 0.52f;
-            Needs.Energy = 0.50f + (float)rng.NextDouble() * 0.45f;
-            Needs.Social = 0.38f + (float)rng.NextDouble() * 0.50f;
+            Mover = GetComponent<GloubMover>();
+            if (Mover == null) Mover = gameObject.AddComponent<GloubMover>();
+            Mover.Setup(20 + id % 70, village);
 
             Agent = GetComponent<GoapAgent>();
             if (Agent == null) Agent = gameObject.AddComponent<GoapAgent>();
-            Agent.DisplayName = displayName;
+            Agent.DisplayName = DisplayName;
             Agent.AgentId = id;
+            Agent.Mover = Mover;
             Agent.Sense = SenseWorld;
             Agent.EvaluateGoals = EvaluateGoals;
-            Agent.Log = village.Log;
+            Agent.Log = null;
+            Agent.InterruptMargin = Mathf.Lerp(0.12f, 0.34f, Traits.C);
             Agent.Actions.Clear();
-            Agent.Actions.Add(new GoToWaterAction());
-            Agent.Actions.Add(new DrinkAction());
-            Agent.Actions.Add(new GoToBushAction());
-            Agent.Actions.Add(new PickFruitAction());
-            Agent.Actions.Add(new EatAction());
-            Agent.Actions.Add(new GoHomeAction());
-            Agent.Actions.Add(new SleepAction());
-            Agent.Actions.Add(new FindFriendAction());
-            Agent.Actions.Add(new ChatAction());
-            Agent.Actions.Add(new WanderAction());
-            Agent.Actions.Add(new DreamAloneAction());
-            Agent.Actions.Add(new ContemplateAction());
-            Agent.Actions.Add(new OfferFruitAction());
-            Agent.Actions.Add(new ComfortAction());
-            Agent.InterruptMargin = Mathf.Lerp(PersonalityTuning.MarginSpont, PersonalityTuning.MarginOrg, Personality.J);
-            Agent.BeforePlan = RollPlanNoise;
-            Agent.ActionStarted = RecordStart;
+            Agent.Actions.AddRange(LifeActions.Build(this));
 
-            _drinkGoal = new GoapGoal("Boire");
-            _drinkGoal.Desired.Set(GoapFacts.IsHydrated, 1);
-            _eatGoal = new GoapGoal("Manger");
-            _eatGoal.Desired.Set(GoapFacts.IsFed, 1);
-            _sleepGoal = new GoapGoal("Dormir");
-            _sleepGoal.Desired.Set(GoapFacts.IsRested, 1);
-            _socialGoal = new GoapGoal("Socialiser");
-            _socialGoal.Desired.Set(GoapFacts.IsSocial, 1);
-            _idleGoal = new GoapGoal("Flâner");
-            _idleGoal.Desired.Set(GoapFacts.Idled, 1);
-            _goals.Clear();
-            _goals.Add(_drinkGoal);
-            _goals.Add(_eatGoal);
-            _goals.Add(_sleepGoal);
-            _goals.Add(_socialGoal);
-            _goals.Add(_idleGoal);
-            _helpGoal = new GoapGoal("Aider");
-            _stockGoal = new GoapGoal("FaireDesRéserves");
-            _stockGoal.Desired.Set(GoapFacts.HasFood, 1);
-            _goals.Add(_helpGoal);
-            _goals.Add(_stockGoal);
+            G(ref gEat, "Manger", F.Fed); G(ref gDrink, "Boire", F.Drank); G(ref gSleep, "Dormir", F.Rested);
+            G(ref gWash, "Se laver", F.Clean); G(ref gWork, "Travailler", F.Worked); G(ref gSchool, "Aller à l'école", F.Studied);
+            G(ref gSocial, "Voir du monde", F.Socialized); G(ref gFun, "S'amuser", F.Entertained); G(ref gComfort, "Se reposer", F.Comforted);
+            G(ref gPurpose, "Se rendre utile", F.Accomplished); G(ref gCare, "S'occuper du bébé", F.CaredChild); G(ref gDate, "Voir son amour", F.Dated);
+            G(ref gMourn, "Se recueillir", F.Mourned); G(ref gEvent, "Événement", F.Attended); G(ref gHeal, "Se soigner", F.Healed);
+            G(ref gBreak, "Craquer", F.BreakDone); G(ref gIntervene, "Intervenir", F.Intervened); G(ref gIdle, "Flâner", F.Idled);
+
+            NextSlowTick = Now + (float)rng.NextDouble();
+            UpdateStage(true);
         }
 
-        // ---------------- personality helpers ----------------
-
-        void RollPlanNoise()
+        void G(ref GoapGoal g, string n, string fact)
         {
-            _noise.Clear();
-            // Imaginative: try a different bush sometimes.
-            _preferredBush = null;
-            if (Village != null && _rng.NextDouble() < PersonalityTuning.OtherBushChanceImag * Personality.N)
-            {
-                var stocked = new List<FruitBush>();
-                foreach (var b in Village.Bushes) if (b != null && b.HasFruit) stocked.Add(b);
-                if (stocked.Count > 0) _preferredBush = stocked[_rng.Next(stocked.Count)];
-            }
+            g = new GoapGoal(n);
+            g.Desired.Set(fact, 1);
+            _goals.Add(g);
         }
 
-        /// <summary>Per-plan cost jitter: imaginative Gloubs explore varied plans, pragmatic ones stay on the cheapest.</summary>
-        public float CostNoise(string actionName)
-        {
-            if (Personality == null) return 0f;
-            if (!_noise.TryGetValue(actionName, out var n))
-            {
-                n = ((float)_rng.NextDouble() * 2f - 1f) * PersonalityTuning.CostNoiseImag * Personality.N;
-                _noise[actionName] = n;
-            }
-            return n;
-        }
-
-        public FruitBush ChosenBush()
-        {
-            if (_preferredBush != null && _preferredBush.HasFruit) return _preferredBush;
-            return NearestStockedBush();
-        }
-
-        void RecordStart(GoapAction a)
-        {
-            Starts.TryGetValue(a.Name, out var c);
-            Starts[a.Name] = c + 1;
-            if (a is PickFruitAction && Agent.ActiveGoal == _stockGoal)
-            {
-                Starts.TryGetValue("Réserve", out var r);
-                Starts["Réserve"] = r + 1;
-            }
-            float need = -1f;
-            switch (a.Name)
-            {
-                case "Boire": need = Needs.Thirst; break;
-                case "Manger": need = Needs.Hunger; break;
-                case "Dormir": need = Needs.Energy; break;
-                case "Discuter": case "Rêvasser": need = Needs.Social; break;
-            }
-            if (need >= 0f)
-            {
-                NeedSumAtStart.TryGetValue(a.Name, out var s);
-                NeedSumAtStart[a.Name] = s + need;
-            }
-        }
-
-        public void AddFriendship(GloubVillager other, float baseAmount)
-        {
-            if (Village == null || other == null) return;
-            float mult = Personality == null ? 1f
-                : Mathf.Lerp(PersonalityTuning.FriendGainEmpath, PersonalityTuning.FriendGainLogic, Personality.T);
-            Village.Friendship.Add(Id, other.Id, baseAmount * mult);
-        }
-
-        public void FinishHelp(string what)
-        {
-            HelpsGiven++;
-            _helpCooldownUntil = Time.time + PersonalityTuning.HelpCooldown;
-            Village?.Log($"[t={Time.time:F1}] {DisplayName} ({Personality.Type}) {what} ♡");
-            HelpTarget = null;
-        }
-
-        /// <summary>A point ~1.2 m in front of this Gloub on the side of the visitor (so they don't overlap).</summary>
-        public Vector3 ApproachPointFor(GloubVillager visitor)
-        {
-            var dir = visitor.transform.position - transform.position;
-            dir.y = 0f;
-            if (dir.sqrMagnitude < 0.01f) dir = Vector3.forward;
-            return transform.position + dir.normalized * 1.2f;
-        }
-
-        public Vector3 QuietSpot()
-        {
-            var best = transform.position;
-            float bestScore = float.NegativeInfinity;
-            for (int k = 0; k < 6; k++)
-            {
-                var p = Village != null ? Village.RandomWanderPoint(transform.position, 1.2f) : transform.position;
-                float nearest = 99f;
-                foreach (var o in Village.Villagers)
-                    if (o != null && o != this) nearest = Mathf.Min(nearest, Horiz(p, o.transform.position));
-                if (nearest > bestScore) { bestScore = nearest; best = p; }
-            }
-            return best;
-        }
-
-        public Vector3 ContemplateSpot()
-        {
-            // Half the time sit by the campfire, otherwise a far point to watch the clouds.
-            if (Village != null && Village.Plaza != null && _rng.NextDouble() < 0.5)
-            {
-                float a = (float)_rng.NextDouble() * Mathf.PI * 2f;
-                return Village.Plaza.transform.position + new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a)) * 2.0f;
-            }
-            return Village != null ? Village.RandomWanderPoint(transform.position, 1.6f) : transform.position;
-        }
-
-        GloubVillager FindNeedyFriend(out bool hungry, out float neediness)
-        {
-            hungry = false; neediness = 0f;
-            GloubVillager best = null;
-            foreach (var o in Village.Villagers)
-            {
-                if (o == null || o == this || o.Needs == null || o.Needs.Sleeping) continue;
-                float aff = Village.Friendship.Get(Id, o.Id);
-                if (aff < 0.12f) continue;
-                float h = Mathf.Clamp01(PersonalityTuning.NeedyHunger - o.Needs.Hunger) * 2.5f;
-                float s = Mathf.Clamp01(PersonalityTuning.NeedySocial - o.Needs.Social) * 2.5f;
-                float n = Mathf.Max(h, s) * (0.6f + aff);
-                if (n > neediness) { neediness = n; best = o; hungry = h >= s; }
-            }
-            return best;
-        }
-
-        public void BindMover(IGoapMover mover)
-        {
-            if (Agent != null) Agent.Mover = mover;
-        }
+        // ================= frame update =================
 
         void Update()
         {
-            if (Needs == null || Agent == null || Village == null || !Village.SimulationReady) return;
+            if (!Alive || Village == null || !Village.Ready) return;
             float dt = Time.deltaTime;
-            Needs.Tick(dt);
-            Agent.Tick(dt);
-            UpdateLookTarget();
-            KeepPersonalSpace(dt);
-        }
+            if (dt <= 0f) return;
+            float h = dt * Tune.HoursPerSecond;
+            Age += h / 24f * Tune.YearsPerDay;
+            UpdateStage(false);
+            Needs.Tick(h, Sleeping, Stage, Inside, Village.Clock.Season == 3);
+            if (Pregnant) Needs[Need.Energie] -= h * 0.01f;
 
-        /// <summary>While chatting/comforting, step back so two chubby bodies stand ~1.5 m apart, face to face.</summary>
-        void KeepPersonalSpace(float dt)
-        {
-            if (!IsChatting || _chatPartner == null) return;
-            var d = transform.position - _chatPartner.transform.position;
-            d.y = 0f;
-            float dist = d.magnitude;
-            const float wanted = 1.5f;
-            if (dist >= wanted) return;
-            if (dist < 0.01f) d = transform.right; // degenerate: pick a side
-            var step = d.normalized * Mathf.Min(wanted - dist, 1.2f * dt);
-            var nav = GetComponent<UnityEngine.AI.NavMeshAgent>();
-            if (nav != null && nav.enabled && nav.isOnNavMesh) nav.Move(step);
-            else transform.position += step;
-        }
-
-        GloubMover _mover;
-
-        void UpdateLookTarget()
-        {
-            if (_mover == null) _mover = GetComponent<GloubMover>();
-            if (_mover == null) return;
-
-            Vector3? look = null;
-            if (IsChatting && _chatPartner != null)
+            if (Now >= NextSlowTick)
             {
-                look = _chatPartner.transform.position;
+                NextSlowTick = Now + 0.25f;
+                Village.Society.SlowTick(this, 0.25f);
+            }
+
+            if (Stage == LifeStage.Bebe)
+            {
+                BabyUpdate();
+                return;
+            }
+
+            if (Engaged)
+            {
+                Mover.StopMoving();
+                if (EngagedWith != null && EngagedWith.Alive) Mover.SetLookTarget(EngagedWith.transform.position);
+                return;
+            }
+            if (EngagedWith != null) { EngagedWith = null; Fighting = false; EngagedLabel = null; }
+
+            Agent.Tick(dt);
+            if (Agent.RunningAction is LifeAction la && la.Look != null)
+                Mover.SetLookTarget(la.Look(this));
+            else Mover.SetLookTarget(null);
+
+            if (!Inside && Now >= _nextEncounter)
+            {
+                _nextEncounter = Now + 0.35f + (float)Rng.NextDouble() * 0.3f;
+                Interactions.Encounter(this);
+            }
+        }
+
+        void BabyUpdate()
+        {
+            // Babies stay by their crib (next to the family door), inside at night.
+            bool night = Village.Clock.IsNight;
+            Sleeping = night || Needs[Need.Energie] < 0.25f;
+            var home = Home;
+            if (home != null)
+            {
+                if (night && !Inside) EnterHouse(home);
+                else if (!night && Inside) ExitHouse();
+                var p = home.ApproachPoint + home.transform.rotation * CribOffset;
+                transform.position = Vector3.Lerp(transform.position, p, 0.2f);
             }
             else
             {
-                var act = Agent.RunningAction;
-                if (act is DrinkAction || act is GoToWaterAction)
+                var mom = Village.Find(MotherId) ?? Village.Find(FatherId);
+                if (mom != null && mom.Alive)
                 {
-                    var w = NearestWater();
-                    if (w != null) look = w.transform.position;
-                }
-                else if (act is PickFruitAction || act is GoToBushAction)
-                {
-                    var b = BushAtFeet() ?? NearestStockedBush();
-                    if (b != null) look = b.transform.position;
-                }
-                else if (act is EatAction)
-                {
-                    // Eat facing the campfire / plaza.
-                    if (Village != null && Village.Plaza != null) look = Village.Plaza.transform.position;
-                }
-                else if (act is SleepAction || act is GoHomeAction)
-                {
-                    // Bed sits in front of the door: face away from the house, toward the village.
-                    if (Home != null) look = Home.ApproachPoint + (Home.ApproachPoint - Home.transform.position);
-                }
-                else if ((act is OfferFruitAction || act is ComfortAction) && HelpTarget != null)
-                {
-                    look = HelpTarget.transform.position;
-                }
-                else if (act is ContemplateAction && Village != null && Village.Plaza != null
-                         && Horiz(transform.position, Village.Plaza.transform.position) < 3.5f)
-                {
-                    look = Village.Plaza.transform.position; // gaze at the campfire
-                }
-                else if (act is FindFriendAction)
-                {
-                    var p = NearbyChatPartner();
-                    if (p != null) look = p.transform.position;
+                    var p = mom.transform.position + mom.transform.right * 0.9f;
+                    transform.position = Vector3.Lerp(transform.position, p, 0.1f);
                 }
             }
-            _mover.SetLookTarget(look);
+            if (Needs[Need.Faim] < 0.3f && !Inside) ShowEmote("ouin!", new Color(0.4f, 0.6f, 1f), 0.3f);
         }
+
+        // ================= life stage / appearance =================
+
+        void UpdateStage(bool force)
+        {
+            LifeStage st = Age < Tune.AgeChild ? LifeStage.Bebe : Age < Tune.AgeTeen ? LifeStage.Enfant
+                : Age < Tune.AgeAdult ? LifeStage.Ado : Age < Tune.AgeElder ? LifeStage.Adulte : LifeStage.Ancien;
+            if (st != Stage || force)
+            {
+                var old = Stage;
+                Stage = st;
+                if (!force) Village.Society.OnStageChanged(this, old);
+                ApplyStagePhysics();
+            }
+            float scale = StageScale() * SizeGene;
+            if (Mathf.Abs(scale - _lastStageScale) > 0.004f)
+            {
+                _lastStageScale = scale;
+                transform.localScale = Vector3.one * scale;
+            }
+        }
+
+        float StageScale()
+        {
+            if (Age < Tune.AgeChild) return Mathf.Lerp(0.38f, 0.5f, Age / Tune.AgeChild);
+            if (Age < Tune.AgeTeen) return Mathf.Lerp(0.5f, 0.7f, (Age - Tune.AgeChild) / (Tune.AgeTeen - Tune.AgeChild));
+            if (Age < Tune.AgeAdult) return Mathf.Lerp(0.7f, 0.92f, (Age - Tune.AgeTeen) / (Tune.AgeAdult - Tune.AgeTeen));
+            if (Age < Tune.AgeElder) return 1f;
+            return Mathf.Lerp(1f, 0.9f, Mathf.Clamp01((Age - Tune.AgeElder) / 25f));
+        }
+
+        void ApplyStagePhysics()
+        {
+            var nav = GetComponent<NavMeshAgent>();
+            if (Stage == LifeStage.Bebe)
+            {
+                if (nav != null) nav.enabled = false;
+                return;
+            }
+            if (nav != null && !Inside && !nav.enabled)
+            {
+                nav.enabled = true;
+                if (NavMesh.SamplePosition(transform.position, out var hit, 3f, NavMesh.AllAreas)) nav.Warp(hit.position);
+            }
+            if (Mover != null)
+            {
+                float speed = Stage == LifeStage.Enfant ? 2.7f : Stage == LifeStage.Ado ? 3.2f : Stage == LifeStage.Ancien ? 2.3f : 3.2f;
+                if (Injury > 0.3f || Sick) speed *= 0.75f;
+                Mover.SetSpeed(speed);
+            }
+            Village.Appearance(this);
+        }
+
+        public void RefreshSpeed() => ApplyStagePhysics();
+
+        // ================= house / visibility =================
+
+        public void EnterHouse(HomeBed h)
+        {
+            if (h == null || Inside) return;
+            Inside = true;
+            InsideHouse = h;
+            Mover.StopMoving();
+            var nav = GetComponent<NavMeshAgent>();
+            if (nav != null) nav.enabled = false;
+            transform.position = h.transform.position;
+            SetVisible(false);
+        }
+
+        public void ExitHouse()
+        {
+            if (!Inside) return;
+            Inside = false;
+            var h = InsideHouse;
+            InsideHouse = null;
+            if (h != null) transform.position = h.ApproachPoint;
+            SetVisible(true);
+            if (Stage != LifeStage.Bebe)
+            {
+                var nav = GetComponent<NavMeshAgent>();
+                if (nav != null)
+                {
+                    nav.enabled = true;
+                    if (NavMesh.SamplePosition(transform.position, out var hit, 3f, NavMesh.AllAreas)) nav.Warp(hit.position);
+                }
+            }
+        }
+
+        public void SetVisible(bool v)
+        {
+            if (_renderers == null) _renderers = GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < _renderers.Length; i++) if (_renderers[i] != null) _renderers[i].enabled = v;
+            var ui = GetComponent<GloubEmotes>();
+            if (ui != null) ui.SetHidden(!v);
+        }
+
+        public void ShowEmote(string text, Color c, float hours)
+        {
+            Emote = text;
+            EmoteColor = c;
+            EmoteUntil = Now + hours;
+        }
+
+        // ================= relations helpers =================
+
+        public Relation Rel(GloubVillager o)
+        {
+            if (!Relations.TryGetValue(o.Id, out var r))
+            {
+                r = new Relation { Other = o.Id, Compat = Gloub.Life.Traits.Compatibility(Traits, o.Traits) };
+                r.Opinion = r.Compat * 8f;
+                if (Village.Society.Kin(this.Id, o.Id) != null) r.Opinion += 25f;
+                Relations[o.Id] = r;
+            }
+            return r;
+        }
+
+        public float Opinion(GloubVillager o) => o == null ? 0f : (Relations.TryGetValue(o.Id, out var r) ? r.Opinion : 0f);
+
+        public void AddOpinion(GloubVillager o, float d)
+        {
+            if (o == null || o == this) return;
+            var r = Rel(o);
+            if (d > 0f) d *= Mathf.Lerp(0.8f, 1.2f, Traits.A);
+            else d *= Mathf.Lerp(1.2f, 0.8f, Traits.A);
+            r.Opinion = Mathf.Clamp(r.Opinion + d, -100f, 100f);
+        }
+
+        public Thought Think(string key, GloubVillager other = null, float scale = 1f)
+        {
+            var th = Mind.Add(key, Now, other != null ? other.Id : -1, other != null ? other.FirstName : null, scale, Traits);
+            if (th != null) th.Text = Genderize(th.Text);
+            return th;
+        }
+
+        public Thought ThinkName(string key, int otherId, string otherName, float scale = 1f)
+        {
+            var th = Mind.Add(key, Now, otherId, otherName, scale, Traits);
+            if (th != null) th.Text = Genderize(th.Text);
+            return th;
+        }
+
+        public string Genderize(string s)
+        {
+            bool f = Sex == Sex.Femme;
+            return s.Replace("(e)", f ? "e" : "").Replace("lui/elle", f ? "elle" : "lui").Replace("Jaloux/se", f ? "Jalouse" : "Jaloux")
+                    .Replace("Fier/fière", f ? "Fière" : "Fier");
+        }
+
+        public GloubVillager Partner => PartnerId >= 0 ? Village.Find(PartnerId) : null;
+        public float PartnerRomance { get { var p = Partner; return p != null && Relations.TryGetValue(p.Id, out var r) ? r.Romance : 0f; } }
+
+        // ================= perception =================
 
         WorldState SenseWorld()
         {
             var s = new WorldState();
-            if (HasFood) s.Set(GoapFacts.HasFood, 1);
-            if (Village.AnyFruitAvailable()) s.Set(GoapFacts.FruitAvailable, 1);
-
-            var pos = transform.position;
-            var well = NearestWater();
-            if (well != null && Horiz(pos, well.ApproachPoint) <= 1.25f) s.Set(GoapFacts.AtWater, 1);
-            var bush = BushAtFeet() ?? NearestStockedBush();
-            if (bush != null && Horiz(pos, bush.ApproachPoint) <= 1.15f) s.Set(GoapFacts.AtBush, 1);
-            if (Home != null && Horiz(pos, Home.ApproachPoint) <= 1.05f) s.Set(GoapFacts.AtHome, 1);
-
-            var near = NearbyChatPartner();
-            if (near != null) s.Set(GoapFacts.NearFriend, 1);
+            var soc = Village.Society;
+            if (HasFruitInHand) s.Set(F.HasFruit, 1);
+            if (Village.AnyFruitAvailable()) s.Set(F.FruitAvail, 1);
+            if (soc.FoodTotal >= 1f && (Money >= Tune.RawPrice || !IsAdult || Job == Job.Retraite || soc.FreeSoup)) s.Set(F.CanBuyFood, 1);
+            if (Home != null && Home.Built) s.Set(F.HasHome, 1);
             return s;
         }
 
+        public bool HasFruitInHand;
+
+        public bool WorkHours
+        {
+            get
+            {
+                float hr = Village.Clock.Hour;
+                if (hr < Tune.WorkStart || hr >= Tune.WorkEnd) return false;
+                if (hr >= 12f && hr < 13f && Job != Job.Cuisinier && Job != Job.Garde) return false;
+                return true;
+            }
+        }
+
+        public bool HasRealJob => IsAdult && Job != Job.Aucun && Job != Job.Retraite && Job != Job.Ecolier;
+
+        public float WorkTarget
+        {
+            get
+            {
+                float t = Mathf.Lerp(5.5f, 8.5f, Traits.C);
+                if (Traits.Has(Quirk.Paresseux)) t -= 1.5f;
+                if (Traits.Has(Quirk.Travailleur)) t += 1.2f;
+                if (Pregnant && PregHours > Tune.PregnancyHours * 0.7f) t *= 0.4f;
+                if (Village.Society.Rationing && (Job == Job.Fermier || Job == Job.Cueilleur)) t += 1.5f;
+                return t;
+            }
+        }
+
+        // ================= goal priorities =================
+
         List<GoapGoal> EvaluateGoals()
         {
-            var P = Personality;
-            // Organised act earlier (treat needs as lower), spontaneous wait until urgent.
-            float shift = (P.J - 0.5f) * PersonalityTuning.ThresholdShift;
-            _drinkGoal.Priority = GloubNeeds.Urgency(Needs.Thirst - shift) * 1.12f;
-            _eatGoal.Priority = GloubNeeds.Urgency(Needs.Hunger - shift) * 1.00f;
-            _sleepGoal.Priority = GloubNeeds.Urgency(Needs.Energy - shift) * 0.92f
-                                  + (P.J > 0.5f && Needs.Energy < 0.65f ? PersonalityTuning.RegularSleepBonus * (P.J - 0.5f) * 2f : 0f);
-            _socialGoal.Priority = GloubNeeds.Urgency(Needs.Social)
-                                   * Mathf.Lerp(PersonalityTuning.SocialWeightIntro, PersonalityTuning.SocialWeightExtro, P.S);
-            _idleGoal.Priority = 0.09f;
+            var t = Traits;
+            var clock = Village.Clock;
+            float hr = clock.Hour;
+            bool night = clock.IsNight;
+            var soc = Village.Society;
+            foreach (var g in _goals) g.Priority = 0f;
 
-            // Organised: keep a fruit in stock.
-            _stockGoal.Priority = (!HasFood && P.J > 0.5f && Village.AnyFruitAvailable() && Needs.Hunger < 0.85f)
-                ? PersonalityTuning.StockPriority * (P.J - 0.5f) * 2f : 0f;
+            // --- survival
+            float mealBonus = (hr >= 7f && hr < 8.5f || hr >= 12f && hr < 13.3f || hr >= 19f && hr < 20.3f) && Needs[Need.Faim] < 0.8f ? 0.22f : 0f;
+            gEat.Priority = LifeNeeds.Urgency(Needs[Need.Faim]) * 1.1f + mealBonus;
+            gDrink.Priority = LifeNeeds.Urgency(Needs[Need.Soif]);
+            float bedtime = Stage == LifeStage.Enfant ? 20f : Stage == LifeStage.Ancien ? 21f : t.Has(Quirk.Fetard) ? 23f : Tune.NightStart;
+            bool sleepTime = hr >= bedtime || hr < Tune.NightEnd;
+            gSleep.Priority = LifeNeeds.Urgency(Needs[Need.Energie]) * 0.95f + (sleepTime && Needs[Need.Energie] < 0.92f ? 0.85f : 0f)
+                              + (t.Has(Quirk.Paresseux) ? 0.06f : 0f);
+            gWash.Priority = LifeNeeds.Urgency(Needs[Need.Hygiene]) * Mathf.Lerp(0.55f, 1.05f, t.C) * (sleepTime ? 0.2f : 1f);
 
-            // Empathic: help a friend in need. Keep the target while a help plan is running.
-            bool helping = Agent.ActiveGoal == _helpGoal && Agent.RunningAction != null && HelpTarget != null;
-            if (helping)
+            // --- schedule
+            if (HasRealJob && WorkHours && HoursWorkedToday < WorkTarget && !Sick)
+                gWork.Priority = 0.8f * Mathf.Lerp(0.8f, 1.25f, t.C) * (t.Has(Quirk.Paresseux) ? 0.75f : 1f) * (t.Has(Quirk.Travailleur) ? 1.2f : 1f)
+                                 * (soc.ChiefRespect(this) > -30f ? 1f : 0.8f);
+            if (IsChild && Age >= 4f && hr >= Tune.SchoolStart && hr < Tune.SchoolEnd && !Sick && clock.Weekday)
+                gSchool.Priority = 0.62f * (0.8f + t.C * 0.4f);
+
+            // --- social / fun / comfort / purpose
+            float evening = hr >= 17.5f && hr < 22f ? 1f : 0f;
+            // Gloubs with a job postpone leisure to the evening unless a need becomes critical.
+            float duty = gWork.Priority > 0f ? 0.55f : 1f;
+            gSocial.Priority = (LifeNeeds.Urgency(Needs[Need.Social]) * Mathf.Lerp(0.7f, 1.25f, t.E) * duty + 0.04f + evening * 0.08f) * (sleepTime ? 0.3f : 1f);
+            gFun.Priority = (LifeNeeds.Urgency(Needs[Need.Amusement]) * Mathf.Lerp(0.8f, 1.15f, t.O) * duty + 0.05f + evening * 0.12f) * (sleepTime ? 0.3f : 1f);
+            gComfort.Priority = LifeNeeds.Urgency(Needs[Need.Confort]) * 0.75f * duty * (sleepTime ? 0.3f : 1f);
+            if (IsAdult && !HasRealJob || Stage == LifeStage.Ado)
+                gPurpose.Priority = LifeNeeds.Urgency(Needs[Need.Accomplissement]) * Mathf.Lerp(0.6f, 1.1f, t.C) * (sleepTime ? 0f : 1f);
+
+            // --- family
+            if (IsAdult && !sleepTime || IsAdult && CareTarget != null)
             {
-                _helpGoal.Priority = Mathf.Max(_helpGoal.Priority, 0.3f);
+                if (Now >= _nextCareScan) { _nextCareScan = Now + 0.25f; CareTarget = soc.NeedyBabyFor(this); }
+                if (CareTarget != null)
+                    gCare.Priority = (0.45f + (1f - CareTarget.Needs[Need.Faim]) * 0.8f) * Mathf.Lerp(0.75f, 1.2f, t.A);
             }
-            else
+            var partner = Partner;
+            if (partner != null && partner.Alive && IsAdult && !sleepTime && Now - LastDateHour > 9f)
+                gDate.Priority = 0.2f + PartnerRomance / 300f + evening * 0.2f + (t.Has(Quirk.Romantique) ? 0.1f : 0f);
+            float grief = Mind.Emo[(int)Emotion.Deuil];
+            if (grief > 0.35f && Now - LastMournHour > 20f && !sleepTime && IsAdult || grief > 0.35f && Stage == LifeStage.Ado && Now - LastMournHour > 20f && !sleepTime)
+                gMourn.Priority = 0.3f + grief * 0.35f;
+
+            // --- village events (weddings, funerals, festivals)
+            var ev = soc.EventFor(this);
+            if (ev != null) gEvent.Priority = ev.PriorityFor(this);
+
+            // --- health
+            if (Sick || Injury > 0.3f) gHeal.Priority = 0.7f + (1f - Health) * 0.5f;
+
+            // --- breakdowns and duty
+            if (Breaking) gBreak.Priority = 3f;
+            if (InterveneTarget != null)
             {
-                _helpGoal.Priority = 0f;
-                HelpTarget = null;
-                if (Time.time >= _helpCooldownUntil)
-                {
-                    var friend = FindNeedyFriend(out bool hungry, out float need);
-                    if (friend != null && need > 0.05f)
-                    {
-                        HelpTarget = friend;
-                        _helpGoal.Desired = new WorldState();
-                        _helpGoal.Desired.Set(hungry ? PFacts.HelpedFood : PFacts.HelpedMood, 1);
-                        _helpGoal.Priority = (1f - P.T) * PersonalityTuning.HelpWeightEmpath * Mathf.Clamp01(need);
-                    }
-                }
+                if (!InterveneTarget.Alive || !InterveneTarget.Fighting) InterveneTarget = null;
+                else gIntervene.Priority = 2.2f;
             }
+            gIdle.Priority = 0.06f;
             return _goals;
         }
 
-        public WaterSource NearestWater()
+        float _nextCareScan;
+
+        // ================= helpers used by actions =================
+
+        public Vector3 Pos => transform.position;
+
+        public float Dist(Vector3 p)
         {
-            return Village != null ? Village.NearestWater(transform.position) : null;
+            var a = transform.position; a.y = 0f; p.y = 0f;
+            return Vector3.Distance(a, p);
         }
 
-        public FruitBush NearestStockedBush()
-        {
-            return Village != null ? Village.NearestStockedBush(transform.position) : null;
-        }
+        public float DistCost(Vector3 p) => Dist(p) * 0.045f;
 
-        public FruitBush BushAtFeet()
+        public void AddSkill(Job j, float h)
         {
-            if (Village == null || Village.Bushes == null) return null;
-            FruitBush best = null;
-            float bestD = 1.2f;
-            var pos = transform.position;
-            for (int i = 0; i < Village.Bushes.Count; i++)
+            int i = (int)j;
+            if (i >= Skills.Length) return;
+            float before = Skills[i];
+            float rate = 0.06f * (0.6f + Traits.O * 0.5f + Traits.C * 0.3f) * (Traits.Has(Quirk.Curieux) ? 1.2f : 1f) * (1f + Education * 0.04f);
+            Skills[i] = Mathf.Min(10f, Skills[i] + rate * h / (1f + Skills[i] * 0.12f));
+            if (Mathf.FloorToInt(Skills[i]) > Mathf.FloorToInt(before))
             {
-                var b = Village.Bushes[i];
-                if (b == null) continue;
-                float d = Horiz(pos, b.ApproachPoint);
-                if (d < bestD)
-                {
-                    bestD = d;
-                    best = b;
-                }
+                Think("progres");
+                Prestige = Mathf.Min(100f, Prestige + 1.5f);
             }
-            return best;
         }
 
-        public GloubVillager ChooseChatPartner()
-        {
-            if (Village == null) return null;
-            if (_stickyPartner != null && Time.time < _stickyUntil && _stickyPartner.IsAvailableForChat)
-                return _stickyPartner;
+        public float Productivity => (0.6f + Skill * 0.1f) * (0.75f + Health * 0.25f) * (Mind.Mood < 25f ? 0.75f : 1f)
+                                     * (Traits.Has(Quirk.Maladroit) ? 0.9f : 1f);
 
-            GloubVillager best = null;
-            float bestScore = float.NegativeInfinity;
-            var villagers = Village.Villagers;
-            for (int i = 0; i < villagers.Count; i++)
+        public bool WillSteal
+        {
+            get
             {
-                var other = villagers[i];
-                if (other == null || other == this || !other.IsAvailableForChat) continue;
-                float affinity = Village.Friendship.Get(Id, other.Id);
-                float dist = Horiz(transform.position, other.transform.position);
-                float score = affinity * 3.2f - dist * 0.06f;
-                // Prefer already-nearby friends so meetings actually happen.
-                if (dist < 3.5f) score += 0.35f;
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    best = other;
-                }
+                if (!IsAdult && Stage != LifeStage.Ado) return false;
+                if (Money >= Tune.RawPrice) return false;
+                float desperation = 1f - Needs[Need.Faim];
+                float honesty = Traits.A * 0.6f + Traits.C * 0.4f;
+                return desperation > 0.55f && honesty < 0.62f;
             }
-
-            _stickyPartner = best;
-            _stickyUntil = Time.time + 4.5f;
-            return best;
         }
 
-        public GloubVillager NearbyChatPartner()
+        public void Die()
         {
-            if (Village == null) return null;
-            var villagers = Village.Villagers;
-            GloubVillager best = null;
-            float bestD = 2.1f;
-            for (int i = 0; i < villagers.Count; i++)
-            {
-                var other = villagers[i];
-                if (other == null || other == this) continue;
-                float d = Horiz(transform.position, other.transform.position);
-                if (d < bestD)
-                {
-                    bestD = d;
-                    best = other;
-                }
-            }
-            return best;
-        }
-
-        public void BeginChat(GloubVillager partner)
-        {
-            _chatPartner = partner;
-            IsChatting = true;
-            if (partner != null) partner.ReceiveChat(this);
-        }
-
-        public void ReceiveChat(GloubVillager from)
-        {
-            IsChatting = true;
-            _chatPartner = from;
-        }
-
-        public void EndChat(GloubVillager partner, bool success)
-        {
-            IsChatting = false;
-            if (partner != null)
-            {
-                partner.IsChatting = false;
-                if (success && Village != null)
-                    AddFriendship(partner, 0.11f);
-                if (success) LastSocialWasDream = false;
-            }
-            _chatPartner = null;
-        }
-
-        public Vector3 RandomWanderPoint()
-        {
-            if (Village != null) return Village.RandomWanderPoint(transform.position,
-                Personality == null ? 1f : Mathf.Lerp(PersonalityTuning.WanderRadiusPrag, PersonalityTuning.WanderRadiusImag, Personality.N));
-            var p = transform.position;
-            float a = Random.Range(0f, Mathf.PI * 2f);
-            float r = Random.Range(2f, 5f);
-            return new Vector3(p.x + Mathf.Cos(a) * r, p.y, p.z + Mathf.Sin(a) * r);
-        }
-
-        public string NeedsSummary()
-        {
-            return $"T={Needs.Thirst:F2} H={Needs.Hunger:F2} E={Needs.Energy:F2} S={Needs.Social:F2} food={(HasFood ? 1 : 0)}";
-        }
-
-        static float Horiz(Vector3 a, Vector3 b)
-        {
-            a.y = 0f;
-            b.y = 0f;
-            return Vector3.Distance(a, b);
+            Alive = false;
+            Sleeping = false;
+            if (Inside) ExitHouse();
+            if (Agent != null) Agent.Abort();
+            var nav = GetComponent<NavMeshAgent>();
+            if (nav != null) nav.enabled = false;
+            var loco = GetComponent<GloubLocomotion>();
+            if (loco != null) loco.enabled = false;
+            if (Mover != null) Mover.enabled = false;
+            var idle = GetComponent<GloubIdle>();
+            if (idle != null) idle.enabled = false;
+            transform.rotation = Quaternion.Euler(0f, transform.eulerAngles.y, 90f);
+            transform.position += Vector3.up * 0.35f * transform.localScale.x;
+            Village.Appearance(this);
         }
     }
 }

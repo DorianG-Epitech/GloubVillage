@@ -11,7 +11,7 @@ namespace Gloub.AI.GOAP
     /// </summary>
     public static class GoapPlanner
     {
-        public const int DefaultMaxExpansions = 220;
+        public const int DefaultMaxExpansions = 90;
 
         sealed class OpenSet
         {
