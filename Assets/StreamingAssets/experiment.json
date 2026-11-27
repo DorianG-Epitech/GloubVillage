@@ -1,0 +1,11 @@
+{
+    "title": "THE GLOUB EXPERIMENT",
+    "seed": 1,
+    "episode": 0,
+    "previousDeaths": 0,
+    "startGloubs": 1,
+    "startSpeed": 1.0,
+    "slowMotionOnDeath": true,
+    "pauseOnDeath": false,
+    "elements": []
+}
