@@ -7,7 +7,7 @@ namespace Gloub.Experiment
     {
         public enum Mode { Wander, Hunt, Eat }
         public Mode State = Mode.Wander;
-        public float Hunger = 0.4f;
+        public float Hunger = 0.1f;
         public ExpGloub Target;
         ExpMover _mover;
         Vector3 _wp;

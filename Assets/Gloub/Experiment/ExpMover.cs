@@ -51,7 +51,27 @@ namespace Gloub.Experiment
             if (dt <= 0f) return;
             _drop = GetComponent<DropIn>();
             if (_drop != null) return;
+            // Substep large scaled dts (x10 / x50) so we don't jump over a pond or a door.
+            int steps = Mathf.Clamp(Mathf.CeilToInt(dt / 0.05f), 1, 40);
+            float sdt = dt / steps;
+            float travelled = 0f;
+            for (int i = 0; i < steps; i++) travelled += Step(sdt);
+            _speedNow = dt > 0.0001f ? travelled / dt : 0f;
+
             var pos = transform.position;
+            Vector3 want = _speedNow > 0.05f ? _dir : Vector3.zero;
+            if (want.sqrMagnitude < 0.001f && _look.HasValue) { want = _look.Value - pos; want.y = 0f; }
+            if (want.sqrMagnitude > 0.001f)
+            {
+                var rot = Quaternion.LookRotation(FaceMinusZ ? -want.normalized : want.normalized, Vector3.up);
+                transform.rotation = Quaternion.RotateTowards(transform.rotation, rot, 540f * Mathf.Min(dt, 0.1f) * 3f);
+            }
+        }
+
+        float Step(float dt)
+        {
+            var pos = transform.position;
+            float travelled = 0f;
             if (_moving)
             {
                 var to = _target - pos; to.y = 0f;
@@ -63,24 +83,14 @@ namespace Gloub.Experiment
                     dir = Avoid(pos, dir, dist);
                     float step = Mathf.Min(dist, Speed * dt);
                     pos += dir * step;
-                    _speedNow = step / dt;
+                    travelled = step;
                     _dir = dir;
                 }
             }
-            else _speedNow = 0f;
-
-            // stay inside the world and out of obstacles even when standing still
             pos = ExpWorld.I != null ? ExpWorld.I.Resolve(pos, Radius, this) : pos;
             if (_drop == null) pos.y = 0f;
             transform.position = pos;
-
-            Vector3 want = _speedNow > 0.05f ? _dir : Vector3.zero;
-            if (want.sqrMagnitude < 0.001f && _look.HasValue) { want = _look.Value - pos; want.y = 0f; }
-            if (want.sqrMagnitude > 0.001f)
-            {
-                var rot = Quaternion.LookRotation(FaceMinusZ ? -want.normalized : want.normalized, Vector3.up);
-                transform.rotation = Quaternion.RotateTowards(transform.rotation, rot, 540f * Mathf.Min(dt, 0.1f) * 3f);
-            }
+            return travelled;
         }
 
         Vector3 Avoid(Vector3 pos, Vector3 dir, float distToTarget)

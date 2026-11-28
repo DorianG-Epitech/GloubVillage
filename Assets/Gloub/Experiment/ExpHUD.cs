@@ -23,7 +23,7 @@ namespace Gloub.Experiment
         ExpWorld _w;
         string _user = "";
         bool _save = true;
-        Vector2 _scroll;
+        int _preset;
 
         struct Card { public ExpGloub G; public float Until; }
         readonly List<Card> _cards = new List<Card>();
@@ -48,6 +48,12 @@ namespace Gloub.Experiment
             _w.Died += g => { _cards.Add(new Card { G = g, Until = Time.unscaledTime + 7f }); };
             _w.ElementAdded += (what, by) => { _toast = what; _toastBy = by; _toastUntil = Time.unscaledTime + 4f; };
             if (ExpWorld.Flag("-expHideControls")) HideControls = true;
+            var res = ExpWorld.Arg("-expRes");
+            if (res != null)
+            {
+                var p = res.ToLowerInvariant().Split('x');
+                if (p.Length == 2 && int.TryParse(p[0], out var rw) && int.TryParse(p[1], out var rh)) Screen.SetResolution(rw, rh, FullScreenMode.Windowed);
+            }
         }
 
         static Texture2D MakeRound(int size, int r)
@@ -116,6 +122,13 @@ namespace Gloub.Experiment
             if (kb.iKey.wasPressedThisFrame) HidePanel = !HidePanel;
             if (kb.f1Key.wasPressedThisFrame) HideAll = !HideAll;
             if (kb.escapeKey.wasPressedThisFrame) _cards.Clear();
+            if (kb.f2Key.wasPressedThisFrame)
+            {
+                // portrait window presets for recording (9:16)
+                int[,] presets = { { 576, 1024 }, { 720, 1280 }, { 1080, 1920 } };
+                _preset = (_preset + 1) % 3;
+                Screen.SetResolution(presets[_preset, 0], presets[_preset, 1], FullScreenMode.Windowed);
+            }
             if (kb.f5Key.wasPressedThisFrame) { Time.timeScale = 1f; SceneManager.LoadScene(SceneManager.GetActiveScene().buildIndex); }
             var mouse = Mouse.current;
             if (mouse != null && mouse.leftButton.wasPressedThisFrame && !OverControls(mouse.position.ReadValue()))
@@ -425,15 +438,13 @@ namespace Gloub.Experiment
             Box(new Rect(0, 0, VW, VH), new Color(0f, 0f, 0f, 0.5f), false);
             Box(r, new Color(0.08f, 0.08f, 0.1f, 0.97f));
             Text(new Rect(r.x, r.y + 20, w, 60), "ADD ONE ELEMENT", 52, new Color(1f, 0.85f, 0.3f), TextAnchor.MiddleCenter, FontStyle.Bold, 0f);
-            Text(new Rect(r.x + 40, r.y + 100, 300, 60), "Comment by:", 34, Color.white, TextAnchor.MiddleLeft, FontStyle.Bold, 0f);
+            Text(new Rect(r.x + 40, r.y + 100, 240, 60), "Comment by", 34, Color.white, TextAnchor.MiddleLeft, FontStyle.Bold, 0f);
             var tf = new GUIStyle(GUI.skin.textField) { font = _font, fontSize = 36, alignment = TextAnchor.MiddleLeft };
             tf.normal.textColor = Color.white; tf.focused.textColor = Color.white;
             GUI.SetNextControlName("user");
-            _user = GUI.TextField(new Rect(r.x + 260, r.y + 98, w - 300, 64), _user, 40, tf);
+            _user = GUI.TextField(new Rect(r.x + 290, r.y + 98, w - 330, 64), _user, 40, tf);
             if (Event.current.type == EventType.Repaint && GUI.GetNameOfFocusedControl() != "user") GUI.FocusControl("user");
-            var tg = new GUIStyle(GUI.skin.toggle) { font = _font, fontSize = 28 };
-            tg.normal.textColor = Color.white; tg.onNormal.textColor = Color.white;
-            _save = GUI.Toggle(new Rect(r.x + 40, r.y + 180, w - 80, 50), _save, "  Save to experiment.json (it will be there in the next episodes)", tg);
+            if (Button(new Rect(r.x + 40, r.y + 178, w - 80, 54), (_save ? "[X]" : "[  ]") + "  Save to experiment.json (kept for next episodes)", _save)) _save = !_save;
             float y0 = r.y + 250f, cw = (w - 80f - gap) / cols;
             for (int i = 0; i < types.Length; i++)
             {

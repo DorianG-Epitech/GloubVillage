@@ -188,8 +188,8 @@ namespace Gloub.AI.GOAP
             if (action.RequiresInRange && Mover != null && !Mover.HasArrived(target, action.ArriveRadius))
             {
                 Mover.MoveTo(target);
-                _moveTimer += dt;
-                WatchStuck(dt, target);
+                _moveTimer += Time.unscaledDeltaTime;
+                WatchStuck(target);
                 if (_failed)
                 {
                     FailPlan($"bloqué en allant à {action.Name}");
@@ -230,8 +230,10 @@ namespace Gloub.AI.GOAP
             }
         }
 
-        void WatchStuck(float dt, Vector3 target)
+        void WatchStuck(Vector3 target)
         {
+            // Unscaled timeouts: at x10/x50, a scaled dt would flag a walker as stuck in 1-2 frames.
+            float t = Time.unscaledDeltaTime;
             var pos = transform.position;
             float moved = Horizontal(pos, _lastProgressPos);
             float toTarget = Horizontal(pos, target);
@@ -242,7 +244,7 @@ namespace Gloub.AI.GOAP
             }
             else
             {
-                _stuckTimer += dt;
+                _stuckTimer += t;
             }
 
             if (_stuckTimer > 7.5f || _moveTimer > MaxMoveSeconds)

@@ -73,19 +73,21 @@ namespace Gloub.Experiment
             _rng = new System.Random(Config.seed);
             var sp = Arg("-expSpeed");
             Speed = sp != null && float.TryParse(sp, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var s) ? s : Mathf.Max(0.1f, Config.startSpeed);
+            var qa = Arg("-expQuitAfter");
+            if (qa != null) float.TryParse(qa, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _quitAfter);
             BuildWorld();
         }
 
         void Start()
         {
-            // elements already added in previous days
+            for (int i = 0; i < Mathf.Max(0, Config.startGloubs); i++)
+                SpawnGloub(i == 0 ? Vector3.zero : FreeSpot(Vector3.zero, 2f, 5f), i % 2 == 0 ? Sex.Homme : Sex.Femme, 4f, true);
+            // elements already added in previous days (the Gloubs still have to discover them)
             foreach (var e in Config.elements)
             {
                 if (!ExpText.TryParse(e.type, out var t)) { Debug.LogWarning("[EXP] unknown element " + e.type); continue; }
                 Spawn(t, e.by, e.HasPos ? new Vector3(e.x, 0f, e.z) : (Vector3?)null, false, e.day);
             }
-            for (int i = 0; i < Mathf.Max(0, Config.startGloubs); i++)
-                SpawnGloub(i == 0 ? Vector3.zero : FreeSpot(Vector3.zero, 2f, 5f), i % 2 == 0 ? Sex.Homme : Sex.Femme, 4f, true);
             Debug.Log($"[EXP] start seed={Config.seed} elements={Config.elements.Count} speed={Speed} config={ConfigPath}");
         }
 
@@ -191,7 +193,18 @@ namespace Gloub.Experiment
                 Things.RemoveAll(t => t == null);
             }
             UpdateLighting();
+            if (Day != _lastDay)
+            {
+                _lastDay = Day;
+                var sb = new System.Text.StringBuilder();
+                foreach (var g in Gloubs) if (g != null && g.Alive) { sb.Append($" #{g.Number}{(g.Sex == Sex.Femme ? "F" : "M")}{(g.IsAdult ? "" : "baby")}{(g.Pregnant ? "+preg" : "")}:"); foreach (var kv in g.Bond) if (kv.Key != null) sb.Append($"{kv.Key.Number}={kv.Value:F2},"); }
+                Debug.Log($"EXP_DAY day={Day} population={Population} deaths={SessionDeaths} things={Things.Count} bonds:{sb}");
+            }
+            if (_quitAfter > 0f && Time.realtimeSinceStartup > _quitAfter) Application.Quit();
         }
+
+        int _lastDay;
+        float _quitAfter = -1f;
 
         void WeatherTick(float h)
         {
@@ -281,6 +294,31 @@ namespace Gloub.Experiment
             return ClampToWorld(around);
         }
 
+        /// <summary>A free spot next to a thing (not blocked by bushes, trees, other huts), closest to 'from'.</summary>
+        public Vector3 Reachable(ExpThing t, Vector3 from)
+        {
+            if (t is ExpWater wr && wr.IsRiver) return t.Approach(from);
+            var direct = t.Approach(from);
+            if (!Blocked(direct, t)) return direct;
+            Vector3 best = direct; float bd = float.MaxValue;
+            for (int i = 0; i < 16; i++)
+            {
+                var c = t.Pos + Flat(i * 22.5f) * (t.ObstacleRadius + 0.75f);
+                c.y = 0f;
+                if (Blocked(c, t)) continue;
+                float d = (c - from).sqrMagnitude;
+                if (d < bd) { bd = d; best = c; }
+            }
+            return best;
+        }
+
+        bool Blocked(Vector3 p, ExpThing except)
+        {
+            foreach (var o in Things)
+                if (o != null && o != except && o.ObstacleRadius > 0f && o.EdgeDistance(p) < 0.5f) return true;
+            return false;
+        }
+
         public Vector3 ClampToWorld(Vector3 p, float frac = 1f)
         {
             p.y = 0f;
@@ -354,7 +392,7 @@ namespace Gloub.Experiment
 
         public ExpGloub ChatPartnerFor(ExpGloub g)
         {
-            if (g.Social > 0.75f || Hours - g.LastChatHour < 2f) return null;
+            if (g.Social > 0.85f || Hours - g.LastChatHour < 2f) return null;
             ExpGloub best = null; float bd = 30f;
             foreach (var o in Gloubs)
             {
@@ -385,7 +423,7 @@ namespace Gloub.Experiment
             var mom = g.Sex == Sex.Femme ? g : null;
             if (mom != null && (mom.Pregnant || Hours - mom.LastBirthHour < 36f)) return null;
             if (Hours - g.LastMateHour < 12f) return null;
-            ExpGloub best = null; float bb = 0.35f;
+            ExpGloub best = null; float bb = 0.3f;
             foreach (var o in Gloubs)
             {
                 if (o == null || o == g || o.Sex == g.Sex || !Fertile(o)) continue;
@@ -467,7 +505,15 @@ namespace Gloub.Experiment
             int bushes = 0;
             foreach (var t in Things) if (t is ExpFood f && !f.Medicinal) bushes++;
             if (bushes >= 25) return;
-            var b = BuildFood(ElementType.BerryBush, FreeSpot(p, 0f, 2f), "");
+            Vector3 spot = FreeSpot(p, 0f, 2f);
+            for (int i = 0; i < 12; i++)
+            {
+                bool near = false;
+                foreach (var t in Things) if ((t is ExpWater || t is ExpShelter || t is ExpFire) && t.EdgeDistance(spot) < 3.5f) { near = true; break; }
+                if (!near) break;
+                spot = FreeSpot(p, 2f, 7f);
+            }
+            var b = BuildFood(ElementType.BerryBush, spot, "");
             b.Stock = 0; b.Refresh();
             g.Known.Add(b);
             Log($"{g.Label} planted a berry bush");
@@ -516,7 +562,7 @@ namespace Gloub.Experiment
         {
             SessionDeaths++;
             Log($"{g.Label} died. Cause: {ExpText.Cause(g.Cause)}. Survived {ExpText.Duration(g.AliveHours)}");
-            Debug.Log($"EXP_DEATH gloub={g.Number} cause={ExpText.Cause(g.Cause)} survivedHours={g.AliveHours:F2} day={Day} clock={Clock}");
+            Debug.Log($"EXP_DEATH gloub={g.Number} cause={ExpText.Cause(g.Cause)} survivedHours={g.AliveHours:F2} day={Day} clock={Clock} age={g.AgeDays:F1} knowsWater={g.KnowsWater} knowsFood={g.KnowsFood} act=\"{g.Activity}\" lastFail={g.Agent.LastFail}");
             var tomb = BuildTomb(g);
             Tombs.Add((g, tomb));
             if (Config.pauseOnDeath) Paused = true;

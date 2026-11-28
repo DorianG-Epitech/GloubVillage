@@ -59,6 +59,7 @@ namespace Gloub.Experiment
         Color _baseCol;
         float _phase;
         float _lastScale = -1f;
+        float _dbg;
 
         readonly List<GoapGoal> _goals = new List<GoapGoal>(16);
         GoapGoal gEat, gDrink, gSleep, gSafe, gWarm, gHeal, gSocial, gMate, gFlee, gPlant, gRecover, gIdle;
@@ -186,7 +187,14 @@ namespace Gloub.Experiment
             Energy = Mathf.Min(Energy, 0.25f + 0.75f * Health);
             bool alone = !World.AnyOtherAlive(this);
             Social -= (alone ? 1f / 26f : 1f / 34f) * h * (Sleeping ? 0.3f : 1f);
-            if (friendNear) Social += 0.08f * h;
+            if (friendNear)
+            {
+                Social += 0.08f * h;
+                // living side by side slowly builds a bond
+                foreach (var o in World.Gloubs)
+                    if (o != null && o != this && o.Alive && !o.InShelter && Vector3.Distance(o.transform.position, transform.position) < 4f)
+                        Bond[o] = Mathf.Clamp01(World.BondOf(this, o) + 0.012f * h);
+            }
             if (World.Cold && !InShelter && !nearFire) Warmth -= h / 9f;
             else Warmth += h / (nearFire || InShelter ? 2f : 5f);
             Satiety = Mathf.Clamp01(Satiety); Hydration = Mathf.Clamp01(Hydration); Energy = Mathf.Clamp01(Energy);
@@ -245,6 +253,13 @@ namespace Gloub.Experiment
                 if (PregHours >= ExpTune.PregnancyHours) { Pregnant = false; PregHours = 0f; LastBirthHour = Now; World.Birth(this); }
             }
 
+            if (ExpWorld.Flag("-expDebug") && Hydration < 0.15f && KnowsWater && Now - _dbg > 1f)
+            {
+                _dbg = Now;
+                var w = Nearest<ExpWater>(x => true);
+                Debug.Log($"EXP_DBG #{Number} hyd={Hydration:F2} en={Energy:F2} hp={Health:F2} act={Activity} goal={(Agent.ActiveGoal != null ? Agent.ActiveGoal.Name : "-")} run={(Agent.RunningAction != null ? Agent.RunningAction.Name : "-")} plan={Agent.PlanSummary} fail={Agent.LastFail} sleeping={Sleeping} inShelter={InShelter} distWater={(w != null ? w.EdgeDistance(transform.position) : -1):F1} pos={transform.position}");
+            }
+
             // ---- displayed state
             var s = ComputeState();
             if (s != State)
@@ -287,8 +302,8 @@ namespace Gloub.Experiment
             if (Hydration < ExpTune.DehydratedBelow) return ExpState.Dehydrated;
             if (Starving) return ExpState.Starving;
             if (Warmth < 0.3f) return ExpState.Freezing;
-            if (Sick) return ExpState.Sick;
             if (Threat != null) return ExpState.Scared;
+            if (Sick) return ExpState.Sick;
             if (Satiety < ExpTune.HungryBelow) return ExpState.Hungry;
             if (Hydration < ExpTune.ThirstyBelow) return ExpState.Thirsty;
             if (Energy < ExpTune.ExhaustedBelow) return ExpState.Exhausted;
@@ -356,11 +371,13 @@ namespace Gloub.Experiment
             gEat.Priority = LifeNeeds.Urgency(Satiety) * 1.1f;
             gDrink.Priority = LifeNeeds.Urgency(Hydration) * 1.15f;
             gSleep.Priority = LifeNeeds.Urgency(Energy) * 0.95f + (night && Energy < 0.9f ? 0.8f : 0f);
+            // a critical need it can fix right now beats sleep (otherwise it would wake up straight away)
+            if (Hydration < 0.25f && KnowsWater || Satiety < 0.12f && KnowsFood) gSleep.Priority *= 0.3f;
             gSafe.Priority = Stress > 0.45f ? Stress * (KnowsShelter ? 0.9f : 0.75f * (1f - despair * 0.6f)) + (night ? 0.15f : 0f) : 0f;
             if (World.Storm && KnowsShelter && !InShelter) gSafe.Priority = Mathf.Max(gSafe.Priority, 1.2f);
             if (Warmth < 0.6f) gWarm.Priority = LifeNeeds.Urgency(Warmth) * 1.25f + 0.2f;
             if (Sick && KnowsHerb) gHeal.Priority = 0.9f;
-            if (World.AnyOtherAlive(this)) gSocial.Priority = LifeNeeds.Urgency(Social) * 0.8f * (night ? 0.3f : 1f);
+            if (World.AnyOtherAlive(this)) gSocial.Priority = (LifeNeeds.Urgency(Social) * 0.8f + 0.14f) * (night ? 0.3f : 1f);
             if (World.MateFor(this) != null && !night) gMate.Priority = 0.5f;
             if (Threat != null) gFlee.Priority = 3f;
             if (World.HasSeeds && Satiety > 0.45f && Now - LastPlantHour > 20f && !night && IsAdult) gPlant.Priority = 0.35f;

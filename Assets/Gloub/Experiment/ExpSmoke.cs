@@ -28,6 +28,7 @@ namespace Gloub.Experiment
             w.StateChanged += OnState;
             w.Died += g => { if (g.Number == 1) StartCoroutine(Shot("death_card", 1.6f, true)); };
             StartCoroutine(Shot("00_drop", 2.5f, false));
+            if (ExpWorld.Flag("-expMenuShot")) StartCoroutine(MenuShot());
         }
 
         void OnState(ExpGloub g, ExpState old, ExpState now)
@@ -52,6 +53,17 @@ namespace Gloub.Experiment
                 yield return new WaitForSecondsRealtime(4f);
                 Application.Quit();
             }
+        }
+
+        IEnumerator MenuShot()
+        {
+            yield return new WaitForSecondsRealtime(5f);
+            ExpHUD.Instance.MenuOpen = true;
+            yield return new WaitForSecondsRealtime(0.5f);
+            yield return new WaitForEndOfFrame();
+            ScreenCapture.CaptureScreenshot(Path.Combine(_dir, "menu.png"));
+            yield return new WaitForSecondsRealtime(0.5f);
+            ExpHUD.Instance.MenuOpen = false;
         }
 
         void Update()

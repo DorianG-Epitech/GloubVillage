@@ -15,6 +15,14 @@ namespace Gloub.Experiment
         public override void ResetRuntime() { base.ResetRuntime(); Timer = 0f; }
         protected static float H(float dt) => dt * ExpTune.HoursPerSecond;
         protected ExpWorld W => G.World;
+
+        /// <summary>Walk target next to a thing; any side counts once close enough (crowds, bushes, ponds).</summary>
+        protected Vector3 Near(ExpThing t, float within)
+        {
+            if (t == null) return G.transform.position;
+            if (t.EdgeDistance(G.transform.position) <= within) return G.transform.position;
+            return W.Reachable(t, G.transform.position);
+        }
     }
 
     public static class ExpActions
@@ -38,7 +46,7 @@ namespace Gloub.Experiment
             public override Vector3 GetTarget(GoapAgent a)
             {
                 if (_f == null || !_f.HasFood) _f = G.Nearest<ExpFood>(f => f.HasFood && !f.Medicinal);
-                return _f != null ? _f.Approach(G.transform.position) : G.transform.position;
+                return Near(_f, 1.3f);
             }
             public override float ArriveRadius => 0.6f;
             public override void OnEnter(GoapAgent a) { if (_f == null || !_f.HasFood) HasFailed = true; }
@@ -65,7 +73,7 @@ namespace Gloub.Experiment
             public override Vector3 GetTarget(GoapAgent a)
             {
                 if (_f == null || !_f.HasFood) _f = G.Nearest<ExpFood>(f => f.HasFood && f.Medicinal);
-                return _f != null ? _f.Approach(G.transform.position) : G.transform.position;
+                return Near(_f, 1.2f);
             }
             public override void OnEnter(GoapAgent a) { if (_f == null || !_f.HasFood) HasFailed = true; }
             public override bool Perform(GoapAgent a, float dt)
@@ -121,7 +129,7 @@ namespace Gloub.Experiment
             public override Vector3 GetTarget(GoapAgent a)
             {
                 _w = G.Nearest<ExpWater>(x => true);
-                return _w != null ? _w.Approach(G.transform.position) : G.transform.position;
+                return Near(_w, 1.3f);
             }
             public override float ArriveRadius => 0.7f;
             public override void OnEnter(GoapAgent a) { if (_w == null) HasFailed = true; }
@@ -153,10 +161,11 @@ namespace Gloub.Experiment
         {
             ExpShelter _s;
             public SleepShelter(ExpGloub g) : base(g, "Sleep in shelter", 1f) { Preconditions.Set(XF.ShelterKnown, 1); Effects.Set(XF.Rested, 1); }
+            public override bool CheckProcedural(GoapAgent a) => G.InShelter || G.Nearest<ExpShelter>(s => s.Built && s.Inside.Count < s.Capacity) != null;
             public override Vector3 GetTarget(GoapAgent a)
             {
-                if (_s == null) _s = G.Nearest<ExpShelter>(s => s.Built);
-                return _s != null ? _s.Approach(G.transform.position) : G.transform.position;
+                if (_s == null) _s = G.Nearest<ExpShelter>(s => s.Built && s.Inside.Count < s.Capacity);
+                return Near(_s, 1.6f);
             }
             public override void OnEnter(GoapAgent a) { if (_s == null || !W.EnterShelter(G, _s)) HasFailed = true; else G.Sleeping = true; }
             public override bool Perform(GoapAgent a, float dt) { G.ShowEmote("zZ", 0.2f); return ShouldWake(G, true); }
@@ -184,10 +193,11 @@ namespace Gloub.Experiment
         {
             ExpShelter _s;
             public Hide(ExpGloub g) : base(g, "Hide in shelter", 1f) { Preconditions.Set(XF.ShelterKnown, 1); Effects.Set(XF.Safe, 1); Effects.Set(XF.Warm, 1); }
+            public override bool CheckProcedural(GoapAgent a) => G.InShelter || G.Nearest<ExpShelter>(s => s.Built && s.Inside.Count < s.Capacity) != null;
             public override Vector3 GetTarget(GoapAgent a)
             {
-                if (_s == null) _s = G.Nearest<ExpShelter>(s => s.Built);
-                return _s != null ? _s.Approach(G.transform.position) : G.transform.position;
+                if (_s == null) _s = G.Nearest<ExpShelter>(s => s.Built && s.Inside.Count < s.Capacity);
+                return Near(_s, 1.6f);
             }
             public override void OnEnter(GoapAgent a) { if (_s == null || !W.EnterShelter(G, _s)) HasFailed = true; }
             public override bool Perform(GoapAgent a, float dt)
@@ -229,7 +239,7 @@ namespace Gloub.Experiment
             public override Vector3 GetTarget(GoapAgent a)
             {
                 if (_s == null) _s = W.ShelterSite(G);
-                return _s != null ? _s.Approach(G.transform.position) : G.transform.position;
+                return Near(_s, 1.6f);
             }
             public override void OnEnter(GoapAgent a) { if (_s == null) HasFailed = true; }
             public override bool Perform(GoapAgent a, float dt)
